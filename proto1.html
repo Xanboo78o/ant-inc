@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>ANT INC — proto 1: scent</title>
+<style>
+  html,body { margin:0; height:100%; overflow:hidden; background:#0a0806;
+              font-family:monospace; -webkit-user-select:none; user-select:none;
+              touch-action:none; overscroll-behavior:none; }
+  canvas { display:block; }
+  #hud { position:fixed; top:0; left:0; right:0; padding:10px 12px;
+         display:flex; gap:16px; font-size:13px; color:#d8cbb0; pointer-events:none;
+         text-shadow:0 1px 2px #000; }
+  #hud b { color:#ffd23f; }
+  #toast { position:fixed; left:0; right:0; top:44%; text-align:center; font-size:18px;
+           color:#ffd23f; text-shadow:0 2px 4px #000; pointer-events:none; opacity:0;
+           transition:opacity .25s; }
+  #hint { position:fixed; bottom:0; left:0; right:0; padding:10px 12px; font-size:11px;
+          color:#6d6152; text-align:center; pointer-events:none; line-height:1.5; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud">
+  <span>ANT INC <b>proto 1</b></span>
+  <span>food <b id="food">0</b></span>
+  <span>mandibles <b id="str">2</b></span>
+  <span id="carry" style="color:#9fe870"></span>
+</div>
+<div id="toast"></div>
+<div id="hint">drag to walk · walk into dirt to dig · underground you're weightless ·
+  up top gravity applies — climb grass, stand on twigs</div>
+<script>
+// ============================================================
+// ANT INC — proto 1
+// ONE primitive: you walk, you leave scent, scent fades, ants read it.
+// Everything else here is scaffolding to make that primitive legible.
+//
+// ART CONTRACT (same as Adam's locked one): 16x16 pixel art at 2x -> T=32,
+// nearest-neighbour. Every material has ONE draw fn in TILE_ART; every
+// creature has ONE fn in SPRITE_ART. Swap a body for ctx.drawImage(img,...)
+// and nothing else changes. ALL ART HERE IS LABELLED PLACEHOLDER — Adam draws.
+// ============================================================
+const TILE_PX = 16, SCALE = 2, T = TILE_PX * SCALE;
+const GW = 90, GH = 150;
+const SURFACE = 8;                 // y of the top soil row
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+function resize() {
+  cv.width = Math.floor(innerWidth); cv.height = Math.floor(innerHeight);
+  ctx.imageSmoothingEnabled = false;
+}
+addEventListener('resize', resize); resize();
+
+// ---- deterministic world (one shared dirt = everyone must generate the same) ----
+let _s = 1337;
+const rnd = () => (_s = (_s * 1664525 + 1013904223) >>> 0) / 4294967296;
+
+// materials: hardness = mandible strength required. Infinity = never.
+const AIR = 0;
+const CLIMB = 9;    // grass stalk — you pass through it AND cling to it (no gravity)
+const STICK = 10;   // twig — a solid platform you stand on
+const MAT = {
+  1: { name:'DIRT',     hard:1,  col:'#5c3f28', col2:'#54391f' },
+  2: { name:'ROCK',     hard:3,  col:'#4a4a4f', col2:'#43434a' },
+  3: { name:'TITANIUM', hard:6,  col:'#8e9aa6', col2:'#7d8894' },
+  4: { name:'GOLD',     hard:5,  col:'#c8a02a', col2:'#b58f22' },
+  5: { name:'RUBY',     hard:8,  col:'#9c2340', col2:'#8a1c36' },
+  6: { name:'URANIUM',  hard:10, col:'#5f8f3a', col2:'#537f31' },
+  7: { name:'BEDROCK',  hard:Infinity, col:'#17171a', col2:'#131316' },
+  8: { name:'FOOD',     hard:1,  col:'#7fbf3f', col2:'#6fae35' },
+  9: { name:'GRASS',    hard:1,  col:'#4e8a3a', col2:'#5e9b46' },
+  10:{ name:'STICK',    hard:2,  col:'#7a5a34', col2:'#6b4e2c' },
+};
+const grid = Array.from({ length: GH }, () => new Uint8Array(GW));
+
+for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+  if (y < SURFACE) { grid[y][x] = AIR; continue; }
+  if (y >= GH - 3) { grid[y][x] = 7; continue; }
+  const d = (y - SURFACE) / (GH - SURFACE);          // 0 at soil, 1 at bedrock
+  let m = rnd() < 0.15 + d * 0.8 ? 2 : 1;            // dirt gives way to rock with depth
+  // ore veins — each ore lives in its own depth band, so depth IS the tier ladder
+  const vein = (lo, hi, chance, mat) => { if (d > lo && d < hi && rnd() < chance) m = mat; };
+  vein(0.30, 0.75, 0.010, 4);   // gold
+  vein(0.45, 0.90, 0.010, 3);   // titanium
+  vein(0.62, 1.00, 0.007, 5);   // ruby
+  vein(0.80, 1.00, 0.005, 6);   // uranium
+  if (d < 0.35 && rnd() < 0.012) m = 8;              // food pockets near the top
+  grid[y][x] = m;
+}
+// A FEW natural caves — the world must read as SOLID EARTH you chew through.
+// They only start well below the surface, so your first tunnel is always yours.
+const CAVE_TOP = SURFACE + 22;
+for (let i = 0; i < 10; i++) {
+  let cx = 4 + rnd() * (GW - 8), cy = CAVE_TOP + rnd() * (GH - CAVE_TOP - 20);
+  for (let s = 0; s < 40; s++) {
+    const r = 0.8 + rnd() * 1.2;
+    for (let y = Math.floor(cy - r); y <= cy + r; y++)
+      for (let x = Math.floor(cx - r); x <= cx + r; x++)
+        if (x > 0 && y > CAVE_TOP && x < GW - 1 && y < GH - 4 && grid[y][x] !== 7) grid[y][x] = AIR;
+    cx += (rnd() - 0.5) * 3; cy += (rnd() - 0.5) * 3;
+    cx = Math.max(2, Math.min(GW - 3, cx)); cy = Math.max(CAVE_TOP + 1, Math.min(GH - 6, cy));
+  }
+}
+// the nest: an open chamber at the surface, and the mouth of the whole world
+const NEST = { x: Math.floor(GW / 2), y: SURFACE + 2 };
+for (let y = SURFACE; y <= NEST.y + 2; y++)
+  for (let x = NEST.x - 3; x <= NEST.x + 3; x++) grid[y][x] = AIR;
+
+// ---- the surface: gravity lives up here, so it needs things to stand on ----
+// grass = vertical stalks off the soil, climbable. twigs = horizontal platforms.
+for (let x = 1; x < GW - 1; x++) {
+  if (grid[SURFACE][x] === AIR) continue;               // nothing grows over the nest mouth
+  if (rnd() < 0.30) {
+    const h = 1 + Math.floor(rnd() * 5);
+    for (let k = 1; k <= h && SURFACE - k >= 1; k++) grid[SURFACE - k][x] = CLIMB;
+  }
+}
+// guaranteed stalks either side of the nest mouth, so there's always a way up
+for (const bx of [NEST.x - 4, NEST.x + 4])
+  for (let k = 1; k <= 5; k++) grid[SURFACE - k][bx] = CLIMB;
+for (let i = 0; i < 16; i++) {
+  const len = 3 + Math.floor(rnd() * 6);
+  const tx = 2 + Math.floor(rnd() * (GW - len - 4));
+  const ty = 1 + Math.floor(rnd() * (SURFACE - 2));
+  for (let k = 0; k < len; k++)
+    if (grid[ty][tx + k] === AIR) grid[ty][tx + k] = STICK;
+}
+
+// grass is walked THROUGH and clung to, so it never blocks; everything else does
+const solid = (x, y) => x < 0 || y < 0 || x >= GW || y >= GH ||
+                        (grid[y][x] !== AIR && grid[y][x] !== CLIMB);
+const matAt = (x, y) => (x < 0 || y < 0 || x >= GW || y >= GH) ? 7 : grid[y][x];
+
+// ============================================================
+// SCENT — the primitive. One float per tile, laid by ants, decays.
+// ============================================================
+const ph = Array.from({ length: GH }, () => new Float32Array(GW));
+const PH_DECAY = 0.994;            // per tick — a trail lives a couple of minutes
+function lay(x, y, amt) {
+  if (x < 0 || y < 0 || x >= GW || y >= GH) return;
+  ph[y][x] = Math.min(1, ph[y][x] + amt);
+}
+function scentAt(x, y) { return (x < 0 || y < 0 || x >= GW || y >= GH) ? 0 : ph[y][x]; }
+
+// ============================================================
+// TILE ART — placeholders. One function per material.
+// ============================================================
+function vary(x, y, n) { return ((x * 7919 + y * 104729) % n); }
+// stable 0..1 hash — scent crumbs must scatter randomly but sit STILL between
+// frames, so the same tile always gets the same specks
+function hash01(x, y, i) {
+  let h = (x * 374761393 + y * 668265263 + i * 2246822519) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function drawTile(m, sx, sy, gx, gy) {
+  const d = MAT[m];
+  // surface props are shapes, not full tiles — the sky shows through them
+  if (m === CLIMB) {
+    ctx.strokeStyle = vary(gx, gy, 2) ? d.col : d.col2; ctx.lineWidth = 3;
+    for (const o of [-6, 2]) {
+      ctx.beginPath(); ctx.moveTo(sx + T / 2 + o, sy + T);
+      ctx.quadraticCurveTo(sx + T / 2 + o * 1.6, sy + T / 2, sx + T / 2 + o * 2.2, sy);
+      ctx.stroke();
+    }
+    return;
+  }
+  if (m === STICK) {
+    ctx.fillStyle = d.col; ctx.fillRect(sx, sy + T / 2 - 5, T, 10);
+    ctx.fillStyle = d.col2; ctx.fillRect(sx, sy + T / 2 + 1, T, 4);
+    return;
+  }
+  ctx.fillStyle = vary(gx, gy, 2) ? d.col : d.col2;
+  ctx.fillRect(sx, sy, T, T);
+  if (m >= 3 && m <= 6) {                       // ores read as chunky nuggets
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    ctx.fillRect(sx + 6, sy + 6, 8, 8);
+    ctx.fillRect(sx + 18, sy + 16, 6, 6);
+  }
+  if (m === 8) {                                // food
+    ctx.fillStyle = '#a8e06a';
+    ctx.beginPath(); ctx.arc(sx + T / 2, sy + T / 2, 8, 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.16)';           // tile seam, keeps the grid readable
+  ctx.fillRect(sx, sy, T, 2);
+}
+const SPRITE_ART = {
+  ant(sx, sy, col, label, labelCol) {           // PLACEHOLDER ant — 3 blobs + legs
+    ctx.strokeStyle = col; ctx.lineWidth = 2;
+    for (const s of [-1, 1]) {
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + s * 9, sy + 7); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + s * 10, sy - 1); ctx.stroke();
+    }
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(sx - 7, sy, 4.5, 0, 7); ctx.fill();   // abdomen
+    ctx.beginPath(); ctx.arc(sx, sy, 3.2, 0, 7); ctx.fill();       // thorax
+    ctx.beginPath(); ctx.arc(sx + 6, sy, 4, 0, 7); ctx.fill();     // head
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5;                     // antennae
+    ctx.beginPath(); ctx.moveTo(sx + 8, sy - 2); ctx.lineTo(sx + 13, sy - 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(sx + 8, sy + 2); ctx.lineTo(sx + 13, sy + 7); ctx.stroke();
+    if (label) {
+      ctx.fillStyle = labelCol; ctx.font = '9px monospace'; ctx.textAlign = 'center';
+      ctx.fillText(label, sx, sy - 14); ctx.textAlign = 'left';
+    }
+  },
+  carried(sx, sy) { ctx.fillStyle = '#a8e06a';
+    ctx.beginPath(); ctx.arc(sx + 11, sy - 8, 5, 0, 7); ctx.fill(); },
+};
+
+// ============================================================
+// entities
+// ============================================================
+const player = { x: NEST.x * T + T / 2, y: NEST.y * T + T / 2, carrying: false, str: 2, food: 0, vy: 0 };
+const R = 9;                                    // ant half-size for collision
+const others = [];
+// other ants CANNOT dig — they can only travel space someone already carved.
+// So they must spawn in open air: search outward from the wanted spot.
+// underground only — never the open sky, or they'd wander off the top of the world
+function findAir(gx, gy) {
+  for (let r = 0; r < 40; r++)
+    for (let y = Math.max(SURFACE, gy - r); y <= gy + r; y++)
+      for (let x = gx - r; x <= gx + r; x++)
+        if (x > 0 && x < GW - 1 && y < GH - 1 && !solid(x, y)) return { x, y };
+  return { x: NEST.x, y: NEST.y };
+}
+// the colony starts home, in the nest. They only get out through tunnels YOU dig.
+for (let i = 0; i < 7; i++) {
+  const p = findAir(NEST.x - 3 + i, NEST.y + 1);
+  others.push({
+    x: p.x * T + T / 2, y: p.y * T + T / 2,
+    carrying: false, vx: 0, vy: 0, name: 'ANT ' + String.fromCharCode(65 + i),
+  });
+}
+
+function canStand(x, y) {
+  for (const [dx, dy] of [[-R,-R],[R,-R],[-R,R],[R,R]])
+    if (solid(Math.floor((x + dx) / T), Math.floor((y + dy) / T))) return false;
+  return true;
+}
+function tryMove(o, dx, dy) {
+  if (canStand(o.x + dx, o.y)) o.x += dx; else dx = 0;
+  if (canStand(o.x, o.y + dy)) o.y += dy;
+  return dx;
+}
+
+// ---- digging: hold into a tile, it cracks, it breaks. hardness gates depth. ----
+let dig = null;                                 // {x,y,prog}
+let blocked = null;                             // {x,y,t} — local "too hard" mark
+let blockedMsg = 0;                             // throttle so it says it once, not 60x/sec
+function tryDig(tx, ty, dt) {
+  const m = matAt(tx, ty);
+  if (m === AIR) { dig = null; return; }
+  const hard = MAT[m].hard;
+  if (player.str < hard) {
+    blocked = { x: tx, y: ty, t: 260 };
+    if (blockedMsg <= 0) {
+      blockedMsg = 1400;
+      toast(MAT[m].name + ' — needs mandibles ' + (hard === Infinity ? '∞' : hard));
+    }
+    dig = null; return;
+  }
+  if (!dig || dig.x !== tx || dig.y !== ty) dig = { x: tx, y: ty, prog: 0 };
+  dig.prog += (dt / 1000) * (player.str / hard) * 1.6;
+  if (dig.prog >= 1) {
+    grid[ty][tx] = AIR;
+    if (m === 8 && !player.carrying) player.carrying = true;
+    else if (m >= 3 && m <= 6) toast('you chewed out ' + MAT[m].name);
+    dig = null;
+  }
+}
+
+// ---- other ants: read scent, take food home, lay strong trail while carrying.
+// This is the whole loop in ~15 lines, and it's why the primitive is worth it. ----
+function stepOther(o, dt) {
+  const gx = Math.floor(o.x / T), gy = Math.floor(o.y / T);
+  if (!o.carrying && matAt(gx, gy) === 8) { grid[gy][gx] = AIR; o.carrying = true; }
+  if (o.carrying && Math.hypot(gx - NEST.x, gy - NEST.y) < 3) { o.carrying = false; }
+
+  let bx = 0, by = 0, best = -1;
+  for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]]) {
+    if (solid(gx + dx, gy + dy)) continue;
+    if (gy + dy < SURFACE) continue;      // they stay underground — no gravity on them
+    // carrying -> head home; empty -> follow the strongest scent you can smell
+    const score = o.carrying
+      ? -Math.hypot(gx + dx - NEST.x, gy + dy - NEST.y) + scentAt(gx + dx, gy + dy) * 2
+      : scentAt(gx + dx, gy + dy) * 4 + Math.random() * 0.35;
+    if (score > best) { best = score; bx = dx; by = dy; }
+  }
+  const sp = 1.5 * dt / 16.6;
+  o.vx += (bx * sp - o.vx) * 0.25; o.vy += (by * sp - o.vy) * 0.25;
+  if (!tryMove(o, o.vx, o.vy)) o.vx = -o.vx;
+  lay(gx, gy, (o.carrying ? 0.05 : 0.006) * dt / 16.6);
+}
+
+// ============================================================
+// input — one finger, drag anywhere. keyboard for desktop.
+// ============================================================
+const keys = {};
+addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+let touch = null;                               // {ox,oy,x,y}
+cv.addEventListener('touchstart', e => {
+  const t = e.changedTouches[0];
+  touch = { ox: t.clientX, oy: t.clientY, x: t.clientX, y: t.clientY };
+  e.preventDefault();
+}, { passive: false });
+cv.addEventListener('touchmove', e => {
+  const t = e.changedTouches[0];
+  if (touch) { touch.x = t.clientX; touch.y = t.clientY; }
+  e.preventDefault();
+}, { passive: false });
+for (const ev of ['touchend', 'touchcancel'])
+  cv.addEventListener(ev, e => { touch = null; e.preventDefault(); }, { passive: false });
+// mouse mirrors touch so it's testable on a laptop
+cv.addEventListener('mousedown', e => touch = { ox: e.clientX, oy: e.clientY, x: e.clientX, y: e.clientY });
+addEventListener('mousemove', e => { if (touch) { touch.x = e.clientX; touch.y = e.clientY; } });
+addEventListener('mouseup', () => touch = null);
+
+function inputVec() {
+  if (touch) {
+    const dx = touch.x - touch.ox, dy = touch.y - touch.oy, d = Math.hypot(dx, dy);
+    if (d < 8) return [0, 0];
+    const m = Math.min(1, d / 55);
+    return [dx / d * m, dy / d * m];
+  }
+  let dx = 0, dy = 0;
+  if (keys['a'] || keys['arrowleft']) dx -= 1;
+  if (keys['d'] || keys['arrowright']) dx += 1;
+  if (keys['w'] || keys['arrowup']) dy -= 1;
+  if (keys['s'] || keys['arrowdown']) dy += 1;
+  const n = Math.hypot(dx, dy);
+  return n ? [dx / n, dy / n] : [0, 0];
+}
+
+let toastT = 0;
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.opacity = 1; toastT = 1800;
+}
+
+// ============================================================
+// main loop
+// ============================================================
+let camX = 0, camY = 0, last = performance.now(), decayAcc = 0;
+function tick(now) {
+  const dt = Math.min(50, now - last); last = now;
+
+  // --- move ---
+  // Underground you're weightless — an ant clings to tunnel walls in any
+  // direction. Above the soil line gravity switches on, and the only way up
+  // is a grass stalk. Grabbing one turns the weight off again.
+  const [ix, iy] = inputVec();
+  const sp = 2.6 * dt / 16.6;
+  const gx0 = Math.floor(player.x / T), gy0 = Math.floor(player.y / T);
+  const inSky = gy0 < SURFACE;
+  const onStalk = matAt(gx0, gy0) === CLIMB;
+
+  if (!inSky || onStalk) {
+    player.vy = 0;
+    if (ix || iy) tryMove(player, ix * sp, iy * sp);
+  } else {
+    player.vy = Math.min(9, player.vy + 0.55 * dt / 16.6);
+    if (ix) tryMove(player, ix * sp, 0);
+    const before = player.y;
+    tryMove(player, 0, player.vy);
+    if (player.y === before) player.vy = 0;              // landed on soil or a twig
+  }
+
+  // blocked by a tile in the direction you're pushing -> chew it
+  if (ix || iy) {
+    const tx = Math.floor((player.x + ix * (R + 4)) / T), ty = Math.floor((player.y + iy * (R + 4)) / T);
+    if (solid(tx, ty)) tryDig(tx, ty, dt); else dig = null;
+  } else dig = null;
+
+  // --- YOU LAY SCENT. carrying food lays much more. ---
+  const pgx = Math.floor(player.x / T), pgy = Math.floor(player.y / T);
+  if (ix || iy) lay(pgx, pgy, (player.carrying ? 0.06 : 0.008) * dt / 16.6);
+
+  // --- food home ---
+  if (player.carrying && Math.hypot(pgx - NEST.x, pgy - NEST.y) < 3) {
+    player.carrying = false; player.food++;
+    document.getElementById('food').textContent = player.food;
+    if (player.food % 5 === 0) {
+      player.str++;
+      document.getElementById('str').textContent = player.str;
+      toast('MANDIBLES ' + player.str + ' — you can chew harder stuff now');
+    } else toast('+1 food');
+  }
+  document.getElementById('carry').textContent = player.carrying ? 'CARRYING FOOD' : '';
+
+  for (const o of others) stepOther(o, dt);
+
+  // --- scent decay (a few times a second is plenty) ---
+  decayAcc += dt;
+  while (decayAcc > 100) {
+    decayAcc -= 100;
+    for (let y = 0; y < GH; y++) { const r = ph[y];
+      for (let x = 0; x < GW; x++) if (r[x] > 0.0015) r[x] *= PH_DECAY; else r[x] = 0; }
+  }
+
+  // --- camera ---
+  camX = Math.max(0, Math.min(GW * T - cv.width, player.x - cv.width / 2));
+  camY = Math.max(0, Math.min(GH * T - cv.height, player.y - cv.height / 2));
+
+  // --- draw ---
+  ctx.fillStyle = '#0a0806'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const x0 = Math.max(0, Math.floor(camX / T)), x1 = Math.min(GW - 1, Math.ceil((camX + cv.width) / T));
+  const y0 = Math.max(0, Math.floor(camY / T)), y1 = Math.min(GH - 1, Math.ceil((camY + cv.height) / T));
+  // sky above the soil line
+  if (y0 < SURFACE) {
+    ctx.fillStyle = '#2b3a4a';
+    ctx.fillRect(0, 0, cv.width, SURFACE * T - camY);
+  }
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const m = grid[y][x];
+    const sx = x * T - camX, sy = y * T - camY;
+    // sky or carved rock goes down first; grass and twigs are drawn ON that
+    if (m === AIR || m === CLIMB || m === STICK) {
+      ctx.fillStyle = y < SURFACE ? '#2b3a4a' : '#120e0a';
+      ctx.fillRect(sx, sy, T, T);
+    }
+    if (m !== AIR) drawTile(m, sx, sy, x, y);
+    // scent sits on anything you can walk through — tunnels, sky, and grass
+    if (m === AIR || m === CLIMB) {
+      const s = ph[y][x];
+      if (s > 0.004) {                                         // THE SCENT — breadcrumbs
+        // stronger scent = MORE crumbs, so a food route reads as a thick sprinkle
+        // and a stale one thins back down to a speck or two as it fades
+        const n = 1 + Math.floor(Math.min(1, s) * 7);
+        ctx.globalAlpha = Math.min(0.9, 0.2 + s * 1.4);
+        ctx.fillStyle = '#ffffff';
+        for (let i = 0; i < n; i++) {
+          const dx = 3 + hash01(x, y, i) * (T - 6);
+          const dy = 3 + hash01(x, y, i + 97) * (T - 6);
+          ctx.beginPath(); ctx.arc(sx + dx, sy + dy, 1.7, 0, 7); ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+  // dig cracks
+  if (dig) {
+    const sx = dig.x * T - camX, sy = dig.y * T - camY;
+    ctx.strokeStyle = 'rgba(255,240,200,' + (0.25 + dig.prog * 0.6) + ')'; ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(sx + 4 + i * 9, sy + 3);
+      ctx.lineTo(sx + 8 + i * 7, sy + 8 + dig.prog * 18);
+      ctx.stroke();
+    }
+  }
+  // nest mouth
+  {
+    const sx = NEST.x * T - camX, sy = NEST.y * T - camY;
+    ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 2;
+    ctx.strokeRect(sx - 3 * T, sy - 2 * T, 7 * T, 4 * T);
+    ctx.fillStyle = '#ffd23f'; ctx.font = '11px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('PLACEHOLDER: NEST — bring food here', sx + T / 2, sy - 2 * T - 6);
+    ctx.textAlign = 'left';
+  }
+  for (const o of others) {
+    SPRITE_ART.ant(o.x - camX, o.y - camY, '#b9a37a', o.name + ' (other player)', '#6d6152');
+    if (o.carrying) SPRITE_ART.carried(o.x - camX, o.y - camY);
+  }
+  SPRITE_ART.ant(player.x - camX, player.y - camY, '#f0e2c0', 'YOU', '#8a7c62');
+  if (player.carrying) SPRITE_ART.carried(player.x - camX, player.y - camY);
+
+  // "too hard" reads on the TILE you're chewing, never as a full-screen wash
+  if (blocked) {
+    blocked.t -= dt; blockedMsg -= dt;
+    if (blocked.t <= 0) blocked = null;
+    else {
+      const a = blocked.t / 260;
+      const sx = blocked.x * T - camX + T / 2, sy = blocked.y * T - camY + T / 2;
+      ctx.strokeStyle = 'rgba(255,120,90,' + a + ')'; ctx.lineWidth = 2;
+      for (let i = 0; i < 4; i++) {
+        const ang = i * 1.57 + 0.4;
+        ctx.beginPath();
+        ctx.moveTo(sx + Math.cos(ang) * 6, sy + Math.sin(ang) * 6);
+        ctx.lineTo(sx + Math.cos(ang) * (12 + (1 - a) * 6), sy + Math.sin(ang) * (12 + (1 - a) * 6));
+        ctx.stroke();
+      }
+    }
+  } else blockedMsg -= dt;
+  // touch stick
+  if (touch) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(touch.ox, touch.oy, 40, 0, 7); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    const dx = touch.x - touch.ox, dy = touch.y - touch.oy, d = Math.hypot(dx, dy) || 1;
+    const m = Math.min(40, d);
+    ctx.beginPath(); ctx.arc(touch.ox + dx / d * m, touch.oy + dy / d * m, 14, 0, 7); ctx.fill();
+  }
+  if (toastT > 0) { toastT -= dt; if (toastT <= 0) document.getElementById('toast').style.opacity = 0; }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
